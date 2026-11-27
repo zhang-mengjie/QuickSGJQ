@@ -1,0 +1,331 @@
+import {
+  AIMove, DIFFICULTY, GameState, Move, PieceData, RankKey,
+  RANK, RANK_LIST, SIDE_INFO, gridDistance, isFriendly
+} from './Model';
+
+export interface CombatActor {
+  rank: RankKey;
+  power: number;
+  value: number;
+}
+
+export interface CombatResult {
+  attackerDies: boolean;
+  defenderDies: boolean;
+  flagCaptured: boolean;
+}
+
+export function occupantPiece(state: GameState, nodeId: string): PieceData | null {
+  const pid = state.occupant[nodeId];
+  if (!pid) return null;
+  const piece = state.pieces[pid];
+  if (!piece || !piece.alive || piece.nodeId !== nodeId) {
+    delete state.occupant[nodeId];
+    return null;
+  }
+  return piece;
+}
+
+export function getLegalMoves(state: GameState, piece: PieceData, debug?: boolean): Move[] {
+  const moves: Move[] = [];
+  if (!piece || !piece.alive || piece.rank === 'flag' || piece.rank === 'mine' || piece.locked || !piece.nodeId) {
+    return moves;
+  }
+  const start = state.nodes[piece.nodeId];
+  const seen: { [id: string]: boolean } = {};
+
+  const pos = (id: string): string => {
+    const node = state.nodes[id];
+    return node ? id + '(' + node.x + ',' + node.y + ')' : id;
+  };
+  const occupantDesc = (occupant: PieceData | null): string => {
+    if (!occupant) return '空位';
+    return SIDE_INFO[occupant.side].short + '·' + RANK[occupant.rank].name +
+      (isFriendly(piece.side, occupant.side) ? '(己方)' : '(敌方)');
+  };
+  const trace = debug ? (msg: string): void => { console.log('[寻路] ' + msg); } : (msg: string): void => {};
+
+  if (debug) {
+    console.log('[寻路] ===== 开始检测 ' + SIDE_INFO[piece.side].short + '·' + RANK[piece.rank].name +
+      ' 起点 ' + pos(piece.nodeId) + ' =====');
+  }
+
+  function tryStop(toId: string, path: string[]): void {
+    if (seen[toId]) {
+      trace('  停靠 ' + pos(toId) + ' 已在结果中，跳过');
+      return;
+    }
+    const node = state.nodes[toId];
+    const occupant = occupantPiece(state, toId);
+    if (occupant && isFriendly(piece.side, occupant.side)) {
+      trace('  停靠 ' + pos(toId) + ' 被' + occupantDesc(occupant) + '阻挡，不可进入');
+      return;
+    }
+    if (occupant && node.type === 'camp') {
+      trace('  停靠 ' + pos(toId) + ' 行营内有' + occupantDesc(occupant) + '，不可进入');
+      return;
+    }
+    seen[toId] = true;
+    moves.push({ to: toId, capture: !!occupant, path: path.slice() });
+    trace('  停靠 ' + pos(toId) + ' 可通过' + (occupant ? '，可攻击' : '（空位）') + '，路径 ' + path.length + ' 步');
+  }
+
+  for (let i = 0; i < start.roads.length; i++) tryStop(start.roads[i].to, [start.roads[i].to]);
+
+  function dfsStraight(fromId: string, toId: string, dir: { x: number; y: number } | null,
+                       visited: { [id: string]: boolean }, path: string[]): void {
+    if (visited[toId]) {
+      trace('  铁路直行 ' + pos(toId) + ' 已访问，跳过');
+      return;
+    }
+    const from = state.nodes[fromId];
+    const to = state.nodes[toId];
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const sx = dx > 0 ? 1 : (dx < 0 ? -1 : 0);
+    const sy = dy > 0 ? 1 : (dy < 0 ? -1 : 0);
+    const diagonal = sx !== 0 && sy !== 0;
+    if (dir && !diagonal && (sx !== dir.x || sy !== dir.y)) {
+      trace('  铁路直行 ' + pos(fromId) + ' -> ' + pos(toId) + ' 由方向(' + dir.x + ',' + dir.y + ')转为(' + sx + ',' + sy +
+        ')，非阵营角部斜线不可拐弯，停止');
+      return;
+    }
+    if (diagonal) {
+      if (dir && dir.x !== 0) {
+        trace('  阵营角部斜线 ' + pos(fromId) + ' -> ' + pos(toId) +
+          ' 由横向沿最上/最下一行到达角点，只有沿最左/最右列纵向来的棋子可转入邻方，停止');
+        return;
+      }
+      trace('  阵营角部斜线 ' + pos(fromId) + ' -> ' + pos(toId) + ' 对角连接不算拐弯，允许通过并重新确定方向');
+    }
+    const nextDir = diagonal ? null : (dir || { x: sx, y: sy });
+    const occupant = occupantPiece(state, toId);
+    if (occupant) {
+      const attackable = !isFriendly(piece.side, occupant.side) && to.type !== 'camp';
+      trace('  铁路直行 ' + pos(toId) + ' 遇到' + occupantDesc(occupant) +
+        (to.type === 'camp' ? '（行营）' : '') + '，' + (attackable ? '可攻击并停止' : '不可通过并停止'));
+      if (attackable) tryStop(toId, path);
+      return;
+    }
+    trace('  铁路直行 ' + pos(toId) + ' 空位，可继续' + (diagonal ? '（已转向，重新确定方向）' : '直行'));
+    tryStop(toId, path);
+    visited[toId] = true;
+    for (let i = 0; i < to.rails.length; i++) {
+      const next = state.nodes[to.rails[i].to];
+      const ndx = next.x - to.x;
+      const ndy = next.y - to.y;
+      const nsx = ndx > 0 ? 1 : (ndx < 0 ? -1 : 0);
+      const nsy = ndy > 0 ? 1 : (ndy < 0 ? -1 : 0);
+      const nextDiagonal = nsx !== 0 && nsy !== 0;
+      if (nextDiagonal || nextDir === null || (nsx === nextDir.x && nsy === nextDir.y)) {
+        dfsStraight(toId, next.id, nextDir, visited, path.concat([next.id]));
+      } else {
+        trace('  铁路直行 ' + pos(toId) + ' -> ' + pos(next.id) + ' 方向(' + nsx + ',' + nsy + ')与既定方向不一致，跳过');
+      }
+    }
+  }
+
+  function dfsEngineer(toId: string, visited: { [id: string]: boolean }, path: string[]): void {
+    if (visited[toId]) {
+      trace('  工兵铁路 ' + pos(toId) + ' 已访问，跳过');
+      return;
+    }
+    const to = state.nodes[toId];
+    visited[toId] = true;
+    const occupant = occupantPiece(state, toId);
+    if (occupant) {
+      const attackable = !isFriendly(piece.side, occupant.side) && to.type !== 'camp';
+      trace('  工兵铁路 ' + pos(toId) + ' 遇到' + occupantDesc(occupant) +
+        (to.type === 'camp' ? '（行营）' : '') + '，' + (attackable ? '可攻击并停止' : '不可通过并停止'));
+      if (attackable) tryStop(toId, path);
+      return;
+    }
+    trace('  工兵铁路 ' + pos(toId) + ' 空位，可继续（工兵可转弯）');
+    tryStop(toId, path);
+    for (let i = 0; i < to.rails.length; i++) {
+      dfsEngineer(to.rails[i].to, visited, path.concat([to.rails[i].to]));
+    }
+  }
+
+  for (let i = 0; i < start.rails.length; i++) {
+    const visited: { [id: string]: boolean } = {};
+    visited[piece.nodeId] = true;
+    const first = start.rails[i].to;
+    if (piece.rank === 'engineer') dfsEngineer(first, visited, [first]);
+    else dfsStraight(piece.nodeId, first, null, visited, [first]);
+  }
+  if (debug) {
+    const list = moves.map(m => pos(m.to) + (m.capture ? '(吃)' : '')).join(' ');
+    console.log('[寻路] 检测完成，共 ' + moves.length + ' 个可走点：' + (list || '无'));
+  }
+  return moves;
+}
+
+export function allMoves(state: GameState, side: number): AIMove[] {
+  const result: AIMove[] = [];
+  const ids = state.sides[side].pieceIds;
+  for (let i = 0; i < ids.length; i++) {
+    const piece = state.pieces[ids[i]];
+    if (!piece.alive) continue;
+    const moves = getLegalMoves(state, piece);
+    for (let j = 0; j < moves.length; j++) {
+      result.push({ piece: piece, to: moves[j].to, capture: moves[j].capture, path: moves[j].path });
+    }
+  }
+  return result;
+}
+
+export function unknownPool(state: GameState, side: number, viewerSide: number): RankKey[] {
+  const pool: RankKey[] = [];
+  const ids = state.sides[side].pieceIds;
+  for (let i = 0; i < RANK_LIST.length; i++) {
+    const rank = RANK_LIST[i];
+    let known = false;
+    for (let j = 0; j < ids.length; j++) {
+      const piece = state.pieces[ids[j]];
+      if (piece.rank !== rank) continue;
+      if (!piece.alive || piece.revealed || piece.side === viewerSide) {
+        known = true;
+        break;
+      }
+    }
+    if (!known) pool.push(rank);
+  }
+  if (!pool.length) pool.push('company');
+  return pool;
+}
+
+export function combatResult(attacker: CombatActor, defender: CombatActor, flagCaptured: boolean): CombatResult {
+  const result: CombatResult = {
+    attackerDies: false,
+    defenderDies: false,
+    flagCaptured: flagCaptured
+  };
+  if (attacker.rank === 'bomb' || defender.rank === 'bomb') {
+    result.attackerDies = true;
+    result.defenderDies = true;
+    return result;
+  }
+  if (flagCaptured) {
+    result.defenderDies = true;
+    return result;
+  }
+  if (attacker.rank === 'engineer' && defender.rank === 'mine') {
+    result.defenderDies = true;
+    return result;
+  }
+  if (defender.rank === 'mine') {
+    result.attackerDies = true;
+    return result;
+  }
+  if (attacker.power > defender.power) result.defenderDies = true;
+  else if (attacker.power < defender.power) result.attackerDies = true;
+  else {
+    result.attackerDies = true;
+    result.defenderDies = true;
+  }
+  return result;
+}
+
+function expectedCombatScore(state: GameState, attacker: PieceData, defender: PieceData): number {
+  if (defender.rank === 'flag') return 400;
+  if (isFriendly(attacker.side, defender.side)) return -999;
+  const pool = defender.revealed ? [defender.rank] : unknownPool(state, defender.side, attacker.side);
+  let total = 0;
+  for (let i = 0; i < pool.length; i++) {
+    const rank = pool[i];
+    const info = RANK[rank];
+    const fake: CombatActor = { rank: rank, power: info.power, value: info.value };
+    const result = combatResult(attacker, fake, false);
+    if (result.defenderDies && !result.attackerDies) total += fake.value + attacker.value * 0.35;
+    else if (result.attackerDies && result.defenderDies) total += fake.value * 0.45 - attacker.value * 0.55;
+    else if (result.attackerDies) total -= attacker.value * (attacker.value < fake.value ? 1.1 : 0.65);
+    else total += 2;
+  }
+  return total / pool.length;
+}
+
+function nearestEnemyHq(state: GameState, side: number) {
+  let best = state.nodes[state.sides[(side + 1) % 4].hqNodeId];
+  let bestDist = 999;
+  const firstPieceId = state.sides[side].pieceIds[0];
+  const reference = state.nodes[firstPieceId ? state.pieces[firstPieceId].nodeId as string : state.sides[side].hqNodeId];
+  for (let s = 0; s < 4; s++) {
+    if (isFriendly(side, s)) continue;
+    const hq = state.nodes[state.sides[s].hqNodeId];
+    const dist = gridDistance(reference, hq);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = hq;
+    }
+  }
+  return best;
+}
+
+export function scoreMove(state: GameState, move: AIMove, difficulty: number): number {
+  const piece = move.piece;
+  const target = state.nodes[move.to];
+  const defender = occupantPiece(state, move.to);
+  const cfg = DIFFICULTY[difficulty] || DIFFICULTY[1];
+  let score = Math.random() * cfg.noise;
+
+  if (defender && !isFriendly(piece.side, defender.side)) {
+    score += expectedCombatScore(state, piece, defender);
+    if (defender.rank === 'flag') score += 500;
+  }
+
+  const enemyHq = nearestEnemyHq(state, piece.side);
+  const pieceNode = state.nodes[piece.nodeId as string];
+  score += (gridDistance(pieceNode, enemyHq) - gridDistance(target, enemyHq)) * (difficulty === 0 ? 1 : 3.2);
+
+  if (target.x >= 4 && target.x <= 10 && target.y >= 3 && target.y <= 11) score += 1.2;
+  if (target.type === 'hq' && target.side === piece.side) score -= 12;
+
+  const myHq = state.nodes[state.sides[piece.side].hqNodeId];
+  if (difficulty > 0 && gridDistance(target, myHq) > 5 && gridDistance(pieceNode, myHq) <= 2) score -= 4;
+
+  if (difficulty === 2) {
+    let risk = 0;
+    for (let s = 0; s < 4; s++) {
+      if (isFriendly(piece.side, s)) continue;
+      const ids = state.sides[s].pieceIds;
+      for (let i = 0; i < ids.length; i++) {
+        const enemy = state.pieces[ids[i]];
+        if (!enemy.alive || !enemy.revealed) continue;
+        const moves = getLegalMoves(state, enemy);
+        for (let j = 0; j < moves.length; j++) {
+          if (moves[j].to === move.to && enemy.power > piece.power && piece.rank !== 'bomb') risk += 8;
+        }
+      }
+    }
+    score -= risk;
+  }
+  return score;
+}
+
+export function aiChooseMove(state: GameState, side: number, difficulty: number): AIMove | null {
+  const moves = allMoves(state, side);
+  if (!moves.length) return null;
+  const cfg = DIFFICULTY[difficulty] || DIFFICULTY[1];
+  if (Math.random() < cfg.randomRate) return moves[Math.floor(Math.random() * moves.length)];
+  let best: AIMove | null = null;
+  let bestScore = -Infinity;
+  for (let i = 0; i < moves.length; i++) {
+    const score = scoreMove(state, moves[i], difficulty);
+    if (score > bestScore) {
+      bestScore = score;
+      best = moves[i];
+    }
+  }
+  return best;
+}
+
+export function hasMovable(state: GameState, side: number): boolean {
+  const ids = state.sides[side].pieceIds;
+  for (let i = 0; i < ids.length; i++) {
+    const piece = state.pieces[ids[i]];
+    if (!piece.alive || piece.rank === 'flag' || piece.rank === 'mine' || piece.locked) continue;
+    if (getLegalMoves(state, piece).length > 0) return true;
+  }
+  return false;
+}

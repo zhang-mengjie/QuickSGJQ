@@ -1,0 +1,9 @@
+{
+  "startScene": "bbbbbbbb-2222-4222-8222-222222222222",
+  "engine": {
+    "debug": false
+  },
+  "preview": {
+    "orientation": "landscape"
+  }
+}
