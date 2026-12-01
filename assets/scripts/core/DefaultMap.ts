@@ -1,9 +1,18 @@
+/**
+ * 默认地图边表：以节点 id 显式声明公路/铁路连接。
+ *
+ * `Board.makeBoardOnly()` 会先按模板生成边，再用本表整体覆盖，
+ * 因此这里是最终生效的地图拓扑。
+ */
+
+/** 一条边：两端节点 id 与类型。 */
 export interface MapEdge {
   a: string;
   b: string;
   type: 'road' | 'rail';
 }
 
+/** 默认生效的公路/铁路边集合。 */
 export const DEFAULT_MAP_EDGES: MapEdge[] = [
   { a: 'n_4_0', b: 'n_4_1', type: 'road' },
   { a: 'n_4_0', b: 'n_5_0', type: 'road' },

@@ -1,20 +1,29 @@
+/**
+ * 规则与 AI 模块：合法性判定、战斗结算、AI 评分与选步。
+ *
+ * 所有函数均为纯逻辑，不依赖渲染层；`getLegalMoves` 同时处理公路、
+ * 铁路直行、工兵飞行与行营安全岛规则。
+ */
 import {
   AIMove, DIFFICULTY, GameState, Move, PieceData, RankKey,
   RANK, RANK_LIST, SIDE_INFO, gridDistance, isFriendly
 } from './Model';
 
+/** 战斗双方的最小信息（用于 AI 模拟）。 */
 export interface CombatActor {
   rank: RankKey;
   power: number;
   value: number;
 }
 
+/** 战斗结果：双方阵亡标记与是否夺旗。 */
 export interface CombatResult {
   attackerDies: boolean;
   defenderDies: boolean;
   flagCaptured: boolean;
 }
 
+/** 读取节点上的存活棋子；顺带清理失效占位。 */
 export function occupantPiece(state: GameState, nodeId: string): PieceData | null {
   const pid = state.occupant[nodeId];
   if (!pid) return null;
@@ -26,6 +35,14 @@ export function occupantPiece(state: GameState, nodeId: string): PieceData | nul
   return piece;
 }
 
+/**
+ * 计算棋子全部合法走法。
+ *
+ * - 公路：仅相邻一步；
+ * - 铁路：非工兵直行不可拐直角弯，工兵可任意转弯；
+ * - 行营：有棋子占据时不可进入；
+ * - 友军节点不可进入。
+ */
 export function getLegalMoves(state: GameState, piece: PieceData, debug?: boolean): Move[] {
   const moves: Move[] = [];
   if (!piece || !piece.alive || piece.rank === 'flag' || piece.rank === 'mine' || piece.locked || !piece.nodeId) {
@@ -50,6 +67,7 @@ export function getLegalMoves(state: GameState, piece: PieceData, debug?: boolea
       ' 起点 ' + pos(piece.nodeId) + ' =====');
   }
 
+  /** 尝试在 toId 停靠：校验占位与行营规则，并记录最短路径。 */
   function tryStop(toId: string, path: string[]): void {
     const node = state.nodes[toId];
     const occupant = occupantPiece(state, toId);
@@ -104,6 +122,7 @@ export function getLegalMoves(state: GameState, piece: PieceData, debug?: boolea
     return { from: from, to: to, sx: sx, sy: sy, diagonal: sx !== 0 && sy !== 0 };
   }
 
+  /** 非工兵铁路 BFS：方向锁定，仅角部斜线例外。 */
   function bfsStraight(): void {
     const queue: StraightState[] = [];
     for (let i = 0; i < start.rails.length; i++) {
@@ -191,6 +210,7 @@ export function getLegalMoves(state: GameState, piece: PieceData, debug?: boolea
     }
   }
 
+  /** 工兵铁路 BFS：允许任意转弯（角部斜穿后仍沿邻方边列直行）。 */
   function bfsEngineer(): void {
     const queue: EngineerState[] = [];
     for (let i = 0; i < start.rails.length; i++) {
@@ -285,6 +305,7 @@ export function getLegalMoves(state: GameState, piece: PieceData, debug?: boolea
   return moves;
 }
 
+/** 枚举某方所有合法走法，供 AI 评分。 */
 export function allMoves(state: GameState, side: number): AIMove[] {
   const result: AIMove[] = [];
   const ids = state.sides[side].pieceIds;
@@ -299,6 +320,7 @@ export function allMoves(state: GameState, side: number): AIMove[] {
   return result;
 }
 
+/** 构建敌方未知棋子池：已阵亡/已翻开的兵种从池中排除，避免 AI 透视。 */
 export function unknownPool(state: GameState, side: number, viewerSide: number): RankKey[] {
   const pool: RankKey[] = [];
   const ids = state.sides[side].pieceIds;
@@ -319,6 +341,7 @@ export function unknownPool(state: GameState, side: number, viewerSide: number):
   return pool;
 }
 
+/** 判定一次战斗的双方存亡：炸弹同归于尽、工兵排雷、大小吃子、同级互灭。 */
 export function combatResult(attacker: CombatActor, defender: CombatActor, flagCaptured: boolean): CombatResult {
   const result: CombatResult = {
     attackerDies: false,
@@ -351,6 +374,7 @@ export function combatResult(attacker: CombatActor, defender: CombatActor, flagC
   return result;
 }
 
+/** 基于未知棋子池估算攻击收益的期望值。 */
 function expectedCombatScore(state: GameState, attacker: PieceData, defender: PieceData): number {
   if (defender.rank === 'flag') return 400;
   if (isFriendly(attacker.side, defender.side)) return -999;
@@ -369,6 +393,7 @@ function expectedCombatScore(state: GameState, attacker: PieceData, defender: Pi
   return total / pool.length;
 }
 
+/** 寻找距己方最近敌对大本营，用于推进评分。 */
 function nearestEnemyHq(state: GameState, side: number) {
   let best = state.nodes[state.sides[(side + 1) % 4].hqNodeId];
   let bestDist = 999;
@@ -386,6 +411,7 @@ function nearestEnemyHq(state: GameState, side: number) {
   return best;
 }
 
+/** 走法评分：吃子收益、推进距离、控盘、护旗与被吃风险。 */
 export function scoreMove(state: GameState, move: AIMove, difficulty: number): number {
   const piece = move.piece;
   const target = state.nodes[move.to];
@@ -427,6 +453,7 @@ export function scoreMove(state: GameState, move: AIMove, difficulty: number): n
   return score;
 }
 
+/** 按难度选择走法：简单档按比例随机，其余取评分最优。 */
 export function aiChooseMove(state: GameState, side: number, difficulty: number): AIMove | null {
   const moves = allMoves(state, side);
   if (!moves.length) return null;
@@ -444,6 +471,7 @@ export function aiChooseMove(state: GameState, side: number, difficulty: number)
   return best;
 }
 
+/** 判断某方是否还有可行动棋子（军旗、地雷、锁定子除外）。 */
 export function hasMovable(state: GameState, side: number): boolean {
   const ids = state.sides[side].pieceIds;
   for (let i = 0; i < ids.length; i++) {

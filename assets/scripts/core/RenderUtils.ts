@@ -1,3 +1,8 @@
+/**
+ * 基础绘图工具：圆角矩形与圆形，统一封装 fill/stroke 调用。
+ */
+
+/** 绘制可选填充与描边的圆角矩形。 */
 export function drawRoundRect(
   g: cc.Graphics,
   x: number,
@@ -31,6 +36,7 @@ export function drawRoundRect(
   }
 }
 
+/** 绘制可选填充与描边的圆形（行营、大本营与棋子高亮）。 */
 export function drawCircle(
   g: cc.Graphics,
   x: number,

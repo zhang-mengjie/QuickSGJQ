@@ -1,9 +1,16 @@
+/**
+ * 棋盘与布阵模块：生成四方棋盘、预设阵型与棋子实例。
+ *
+ * 棋盘用 Node-Edge 图结构表示；`DEFAULT_MAP_EDGES` 会覆盖自动生成的边，
+ * 从而得到最终的公路/铁路连接关系。
+ */
 import {
   GameState, Layout, NodeData, PieceData, RankKey, SideData,
   RANK, RANK_LIST, SIDE_INFO, gridDistance, nodeKey, rotatePoint, shuffle
 } from './Model';
 import { DEFAULT_MAP_EDGES } from './DefaultMap';
 
+/** 棋盘模板节点（单方 4 行 × 5 列）。 */
 interface TemplateNode {
   x: number;
   y: number;
@@ -11,6 +18,7 @@ interface TemplateNode {
   depth: number;
 }
 
+/** 生成不含棋子的空棋盘：四方各 20 点 + 中央 9 个中立点。 */
 export function makeBoardOnly(): GameState {
   const state: GameState = {
     nodes: {},
@@ -208,6 +216,7 @@ export function makeBoardOnly(): GameState {
   return state;
 }
 
+/** 按风格生成合法布阵：军旗在大本营、地雷后两行、炸弹后三行、行营为空。 */
 export function generateLayout(state: GameState, side: number, style: string): Layout {
   const layout: Layout = {};
   const nodes = state.sides[side].nodes.map(id => state.nodes[id]).filter(n => n.type !== 'camp');
@@ -265,6 +274,7 @@ export function generateLayout(state: GameState, side: number, style: string): L
   return layout;
 }
 
+/** 生成固定默认阵型（玩家首次进入布阵时使用）。 */
 export function generateDefaultLayout(state: GameState, side: number): Layout {
   const layout: Layout = {};
   const coords = state.sides[side].nodes.map(id => state.nodes[id]);
@@ -310,6 +320,7 @@ export function generateDefaultLayout(state: GameState, side: number): Layout {
   return layout;
 }
 
+/** 根据四方布阵创建棋子实例；大本营内棋子初始即锁定。 */
 export function populatePieces(state: GameState, layouts: Layout[]): void {
   const counters = [0, 0, 0, 0];
   for (let side = 0; side < 4; side++) {
@@ -341,6 +352,7 @@ export function populatePieces(state: GameState, layouts: Layout[]): void {
   }
 }
 
+/** 创建完整对局状态：玩家使用自定义布阵，其余三方由 AI 生成。 */
 export function createFullState(playerLayout: Layout, difficulty: number): GameState {
   const state = makeBoardOnly();
   const layouts: Layout[] = [
