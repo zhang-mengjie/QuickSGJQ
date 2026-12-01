@@ -5,9 +5,101 @@ import {
 import { createFullState, generateDefaultLayout, generateLayout, makeBoardOnly } from './core/Board';
 import { aiChooseMove, combatResult, getLegalMoves, hasMovable, occupantPiece } from './core/Rules';
 import { drawCircle, drawRoundRect } from './core/RenderUtils';
-import { Sound } from './core/Sound';
 
 const { ccclass, property } = cc._decorator;
+
+type Tone = { freq: number; endFreq: number; dur: number; type: string; gain: number; delay: number };
+
+class SoundManager {
+  private ctx: any = null;
+  private unlocked = false;
+
+  private getCtx(): any {
+    if (this.ctx) return this.ctx;
+    try {
+      const w: any = Function('return this')();
+      const Ctor = w && (w.AudioContext || w.webkitAudioContext);
+      if (!Ctor) return null;
+      this.ctx = new Ctor();
+      return this.ctx;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  unlock(): void {
+    if (this.unlocked) return;
+    const ctx = this.getCtx();
+    if (!ctx) return;
+    try {
+      if (ctx.state === 'suspended') ctx.resume();
+      this.unlocked = true;
+    } catch (e) { /* ignore */ }
+  }
+
+  private tone(tones: Tone[]): void {
+    const ctx = this.getCtx();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      try { ctx.resume(); } catch (e) { /* ignore */ }
+    }
+    const now = ctx.currentTime;
+    for (let i = 0; i < tones.length; i++) {
+      const t = tones[i];
+      try {
+        const osc = ctx.createOscillator();
+        const vol = ctx.createGain();
+        osc.type = t.type;
+        osc.frequency.setValueAtTime(t.freq, now + t.delay);
+        if (t.endFreq !== t.freq) osc.frequency.exponentialRampToValueAtTime(t.endFreq, now + t.delay + t.dur);
+        vol.gain.setValueAtTime(0.0001, now + t.delay);
+        vol.gain.exponentialRampToValueAtTime(t.gain, now + t.delay + 0.012);
+        vol.gain.exponentialRampToValueAtTime(0.0001, now + t.delay + t.dur);
+        osc.connect(vol);
+        vol.connect(ctx.destination);
+        osc.start(now + t.delay);
+        osc.stop(now + t.delay + t.dur + 0.02);
+      } catch (e) { /* ignore */ }
+    }
+  }
+
+  playSelect(): void { this.tone([{ freq: 660, endFreq: 880, dur: 0.07, type: 'triangle', gain: 0.07, delay: 0 }]); }
+  playStep(): void { this.tone([{ freq: 320, endFreq: 420, dur: 0.09, type: 'triangle', gain: 0.08, delay: 0 }]); }
+  playRail(): void {
+    this.tone([
+      { freq: 220, endFreq: 760, dur: 0.22, type: 'sawtooth', gain: 0.045, delay: 0 },
+      { freq: 540, endFreq: 920, dur: 0.18, type: 'sine', gain: 0.03, delay: 0.04 }
+    ]);
+  }
+  playCapture(): void {
+    this.tone([
+      { freq: 440, endFreq: 660, dur: 0.11, type: 'square', gain: 0.045, delay: 0 },
+      { freq: 660, endFreq: 990, dur: 0.16, type: 'triangle', gain: 0.065, delay: 0.1 }
+    ]);
+  }
+  playAttackFail(): void {
+    this.tone([
+      { freq: 300, endFreq: 90, dur: 0.28, type: 'sawtooth', gain: 0.055, delay: 0 },
+      { freq: 150, endFreq: 60, dur: 0.3, type: 'triangle', gain: 0.05, delay: 0.03 }
+    ]);
+  }
+  playMutualDeath(): void {
+    this.tone([
+      { freq: 180, endFreq: 55, dur: 0.3, type: 'square', gain: 0.055, delay: 0 },
+      { freq: 130, endFreq: 40, dur: 0.32, type: 'sawtooth', gain: 0.05, delay: 0.02 },
+      { freq: 820, endFreq: 180, dur: 0.12, type: 'triangle', gain: 0.03, delay: 0 }
+    ]);
+  }
+  playFlag(): void {
+    this.tone([
+      { freq: 523, endFreq: 523, dur: 0.12, type: 'sine', gain: 0.08, delay: 0 },
+      { freq: 659, endFreq: 659, dur: 0.12, type: 'sine', gain: 0.08, delay: 0.11 },
+      { freq: 784, endFreq: 784, dur: 0.22, type: 'sine', gain: 0.09, delay: 0.22 }
+    ]);
+  }
+}
+
+const Sound = new SoundManager();
 
 interface ButtonHit {
   x: number;
@@ -77,8 +169,10 @@ export default class GameView extends cc.Component {
   private effects: EffectData[] = [];
   private piecePos: { [id: string]: { x: number; y: number } } = {};
   private pieceAnims: { [id: string]: PieceAnim } = {};
+  private moveAnimating: boolean = false;
   private phase: 'menu' | 'setup' | 'battle' | 'result' | 'mapedit' = 'menu';
   private difficulty: number = 1;
+  private showEnemyRanks: boolean = false;
   private selectedPieceId: string | null = null;
   private legalTargets: string[] = [];
   private legalMoves: Move[] = [];
@@ -108,7 +202,7 @@ export default class GameView extends cc.Component {
 
   update(dt: number): void {
     this.updateAnimations(dt);
-    if (this.phase === 'battle' && this.state && !this.state.result) {
+    if (this.phase === 'battle' && this.state && !this.state.result && !this.moveAnimating) {
       this.state.timeLeft -= dt;
       if (this.state.timeLeft <= 0) this.onTimeout();
     }
@@ -121,10 +215,26 @@ export default class GameView extends cc.Component {
       if (!raw) return;
       const parsed = JSON.parse(raw) as Layout;
       const base = makeBoardOnly();
-      let valid = !!parsed && Object.keys(parsed).length >= 18;
+      const expected: { [rank: string]: number } = {};
+      const actual: { [rank: string]: number } = {};
+      for (let i = 0; i < RANK_LIST.length; i++) {
+        expected[RANK_LIST[i]] = (expected[RANK_LIST[i]] || 0) + 1;
+        actual[RANK_LIST[i]] = 0;
+      }
+      let valid = !!parsed && Object.keys(parsed).length === RANK_LIST.length;
       if (valid) {
         for (const key in parsed) {
-          if (!parsed[key] || !base.nodes[key] || base.nodes[key].side !== 0 || base.nodes[key].type === 'camp') {
+          const rank = parsed[key];
+          if (!rank || actual[rank] === undefined || !base.nodes[key] || base.nodes[key].side !== 0 || base.nodes[key].type === 'camp') {
+            valid = false;
+            break;
+          }
+          actual[rank]++;
+        }
+      }
+      if (valid) {
+        for (const rank in expected) {
+          if (actual[rank] !== expected[rank]) {
             valid = false;
             break;
           }
@@ -152,6 +262,7 @@ export default class GameView extends cc.Component {
     this.legalMoves = [];
     this.pieceAnims = {};
     this.effects = [];
+    this.moveAnimating = false;
   }
 
   private enterMapEdit(): void {
@@ -392,10 +503,11 @@ export default class GameView extends cc.Component {
     this.phase = 'battle';
     this.selectedPieceId = null;
     this.legalTargets = [];
-    this.legalMoves = [];
     this.effects = [];
     this.piecePos = {};
     this.pieceAnims = {};
+    this.legalMoves = [];
+    this.moveAnimating = false;
     this.addLog('战斗开始！红军与绿方结盟，蓝黄联军迎战。', [255, 226, 156]);
     this.scheduleNextTurn();
   }
@@ -415,15 +527,26 @@ export default class GameView extends cc.Component {
     return null;
   }
 
-  private isFlagExposed(side: number): boolean {
+  private removeSidePieces(side: number): void {
     const state = this.state;
-    if (!state || (side !== 1 && side !== 3)) return false;
+    if (!state) return;
     const ids = state.sides[side].pieceIds;
     for (let i = 0; i < ids.length; i++) {
       const piece = state.pieces[ids[i]];
-      if (piece.rank === 'commander') return !piece.alive;
+      if (!piece) continue;
+      if (piece.nodeId) delete state.occupant[piece.nodeId];
+      piece.alive = false;
+      piece.nodeId = null;
+      piece.locked = false;
+      delete this.piecePos[piece.id];
+      delete this.pieceAnims[piece.id];
     }
-    return false;
+  }
+
+  private isFlagExposed(side: number): boolean {
+    if (side !== 1 && side !== 3) return false;
+    const flag = this.findFlag(side);
+    return !!flag && flag.alive && flag.revealed;
   }
 
   private nextActiveSide(from: number): number {
@@ -459,15 +582,36 @@ export default class GameView extends cc.Component {
   }
 
   private onTimeout(): void {
-    if (!this.state) return;
+    if (!this.state || this.moveAnimating) return;
     const side = this.state.turn;
     const move = side === 0 ? null : aiChooseMove(this.state, side, this.state.difficulty);
     this.doTurn(side, move, true);
   }
 
-  private doTurn(side: number, forcedMove: AIMove | null, timedOut?: boolean): void {
+  private finishTurn(side: number): void {
+    this.moveAnimating = false;
     const state = this.state;
     if (!state || this.phase !== 'battle' || state.result || state.turn !== side) return;
+    if (this.checkResult()) return;
+    const next = this.nextActiveSide(side);
+    if (next < 0) {
+      this.finishDraw('全场无子可动，双方判和');
+      return;
+    }
+    state.turn = next;
+    this.selectedPieceId = null;
+    this.legalTargets = [];
+    this.legalMoves = [];
+    if (state.moveCount - state.lastCaptureMove >= 40) {
+      this.finishDraw('连续40步无吃子，自动判和');
+      return;
+    }
+    this.scheduleNextTurn();
+  }
+
+  private doTurn(side: number, forcedMove: AIMove | null, timedOut?: boolean): void {
+    const state = this.state;
+    if (!state || this.phase !== 'battle' || state.result || state.turn !== side || this.moveAnimating) return;
 
     let move = forcedMove;
     if (!move) {
@@ -487,38 +631,21 @@ export default class GameView extends cc.Component {
     if (!move) {
       state.skips[side]++;
       this.addLog(SIDE_INFO[side].name + (timedOut ? '超时，自动跳过' : '无子可动，跳过'), [255, 181, 92]);
+      this.finishTurn(side);
     } else {
-      this.executeMove(move, timedOut);
+      this.moveAnimating = true;
+      this.executeMove(move, timedOut, () => this.finishTurn(side));
     }
-
-    if (this.checkResult()) return;
-    const next = this.nextActiveSide(side);
-    if (next < 0) {
-      this.finishDraw('全场无子可动，双方判和');
-      return;
-    }
-
-    state.turn = next;
-    this.selectedPieceId = null;
-    this.legalTargets = [];
-    this.legalMoves = [];
-    if (state.moveCount - state.lastCaptureMove >= 40) {
-      this.finishDraw('连续40步无吃子，自动判和');
-      return;
-    }
-    this.scheduleNextTurn();
   }
 
-  private executeMove(move: AIMove, timedOut?: boolean): void {
+  private executeMove(move: AIMove, timedOut: boolean | undefined, onComplete: () => void): void {
     const state = this.state;
     if (!state) return;
     const attacker = move.piece;
     if (!attacker.nodeId) return;
     const fromNode = state.nodes[attacker.nodeId];
     const toNode = state.nodes[move.to];
-    const defender = occupantPiece(state, move.to);
     const fromKey = attacker.nodeId;
-    attacker.revealed = true;
 
     const movePath: string[] = [fromKey];
     if (move.path && move.path.length) {
@@ -534,80 +661,111 @@ export default class GameView extends cc.Component {
       return this.gridToLocal(n.x, n.y);
     });
 
-    if (defender && !isFriendly(attacker.side, defender.side)) {
-      defender.revealed = true;
-      const isFlag = defender.rank === 'flag';
-      const result = combatResult(attacker, defender, isFlag);
-      let text = SIDE_INFO[attacker.side].short + '·' + attacker.name + ' 攻击 ' + SIDE_INFO[defender.side].short + '·' + defender.name;
-      if (isFlag) text += '，夺旗成功！';
-      else if (result.attackerDies && result.defenderDies) text += '，同归于尽';
-      else if (result.defenderDies) text += '，吃掉目标';
-      else text += '，攻击失败';
-      this.addLog(text, isFlag ? [255, 221, 116] : [230, 238, 248]);
-      if (isFlag && result.defenderDies) Sound.playFlag();
-      else Sound.playCapture();
+    this.piecePos[attacker.id] = { x: movePoints[0].x, y: movePoints[0].y };
+    this.pieceAnims[attacker.id] = { points: movePoints, t: 0, dur: moveDur };
+    this.effects.push({
+      x: fromNode.x,
+      y: fromNode.y,
+      toX: toNode.x,
+      toY: toNode.y,
+      path: movePath,
+      t: 0,
+      dur: moveDur,
+      color: SIDE_INFO[attacker.side].color,
+      move: true
+    });
 
-      if (result.attackerDies) {
-        attacker.alive = false;
-        attacker.nodeId = null;
-        delete state.occupant[fromKey];
+    this.scheduleOnce(() => {
+      if (this.state !== state || (this.phase !== 'battle' && this.phase !== 'result')) {
+        this.moveAnimating = false;
+        return;
       }
-      if (result.defenderDies) {
-        defender.alive = false;
-        defender.nodeId = null;
-        delete state.occupant[move.to];
-        if (!result.attackerDies) {
-          attacker.kills++;
-          state.captures[attacker.side]++;
-        } else {
-          state.captures[defender.side]++;
+      const defender = occupantPiece(state, move.to);
+      let combatHappened = false;
+      if (defender && !isFriendly(attacker.side, defender.side)) {
+        combatHappened = true;
+        attacker.revealed = true;
+        defender.revealed = true;
+        const isFlag = defender.rank === 'flag';
+        const result = combatResult(attacker, defender, isFlag);
+        const fallenCommanderSide = result.defenderDies && defender.rank === 'commander'
+          ? defender.side
+          : (result.attackerDies && attacker.rank === 'commander' ? attacker.side : null);
+        if (fallenCommanderSide !== null) {
+          const flag = this.findFlag(fallenCommanderSide);
+          if (flag) {
+            flag.revealed = true;
+            this.addLog(SIDE_INFO[fallenCommanderSide].name + '司令阵亡，军旗位置已暴露', [255, 220, 120]);
+          }
+        }
+        let text = SIDE_INFO[attacker.side].short + '·' + attacker.name + ' 攻击 ' + SIDE_INFO[defender.side].short + '·' + defender.name;
+        if (isFlag) text += '，夺旗成功！';
+        else if (result.attackerDies && result.defenderDies) text += '，同归于尽';
+        else if (result.defenderDies) text += '，吃掉目标';
+        else text += '，攻击失败';
+        this.addLog(text, isFlag ? [255, 221, 116] : [230, 238, 248]);
+
+        if (isFlag && result.defenderDies) Sound.playFlag();
+        else if (result.attackerDies && result.defenderDies) Sound.playMutualDeath();
+        else if (result.attackerDies) Sound.playAttackFail();
+        else if (result.defenderDies) Sound.playCapture();
+
+        this.effects.push({
+          x: toNode.x,
+          y: toNode.y,
+          t: 0,
+          dur: 0.55,
+          color: isFlag ? [255, 220, 100] : [255, 120, 90],
+          big: isFlag
+        });
+
+        if (result.attackerDies) {
+          attacker.alive = false;
+          attacker.nodeId = null;
+        }
+        if (result.defenderDies) {
+          defender.alive = false;
+          defender.nodeId = null;
+          delete state.occupant[move.to];
+          if (!result.attackerDies) {
+            attacker.kills++;
+            state.captures[attacker.side]++;
+          } else {
+            state.captures[defender.side]++;
+          }
+        }
+        if (isFlag && result.defenderDies) {
+          this.addLog(SIDE_INFO[defender.side].name + '军旗被夺，全军撤离', [255, 200, 120]);
+          this.removeSidePieces(defender.side);
+        }
+      } else if (isRail) {
+        Sound.playRail();
+      } else {
+        Sound.playStep();
+      }
+
+      delete state.occupant[fromKey];
+      if (attacker.alive) {
+        attacker.nodeId = move.to;
+        state.occupant[move.to] = attacker.id;
+        if (toNode.type === 'hq' && toNode.side === attacker.side && attacker.rank !== 'flag') {
+          attacker.locked = true;
         }
       }
-      this.effects.push({
-        x: toNode.x,
-        y: toNode.y,
-        t: 0,
-        dur: 0.55,
-        color: isFlag ? [255, 220, 100] : [255, 120, 90],
-        big: isFlag
-      });
-    } else {
-      delete state.occupant[fromKey];
-      if (isRail) Sound.playRail();
-      else Sound.playStep();
-    }
-
-    if (attacker.alive) {
-      attacker.nodeId = move.to;
-      state.occupant[move.to] = attacker.id;
-      if (toNode.type === 'hq' && toNode.side === attacker.side && attacker.rank !== 'flag') {
-        attacker.locked = true;
-      }
-      this.piecePos[attacker.id] = { x: movePoints[0].x, y: movePoints[0].y };
-      this.pieceAnims[attacker.id] = { points: movePoints, t: 0, dur: moveDur };
-      this.effects.push({
-        x: fromNode.x,
-        y: fromNode.y,
-        toX: toNode.x,
-        toY: toNode.y,
-        path: movePath,
-        t: 0,
-        dur: moveDur,
-        color: SIDE_INFO[attacker.side].color,
-        move: true
-      });
+      delete this.pieceAnims[attacker.id];
+      const endPoint = movePoints[movePoints.length - 1];
+      this.piecePos[attacker.id] = { x: endPoint.x, y: endPoint.y };
       if (timedOut) this.addLog(SIDE_INFO[attacker.side].name + '超时自动行棋', [255, 181, 92]);
-    }
-
-    state.moveCount++;
-    if (defender && !isFriendly(attacker.side, defender.side) && (!attacker.alive || !defender.alive)) {
-      state.lastCaptureMove = state.moveCount;
-    }
+      state.moveCount++;
+      if (combatHappened) state.lastCaptureMove = state.moveCount;
+      this.checkResult();
+      onComplete();
+    }, moveDur);
   }
 
   private checkResult(): boolean {
     const state = this.state;
-    if (!state) return false;
+    if (!state || state.result) return false;
     const flagAlive = (side: number): boolean => {
       const flag = this.findFlag(side);
       return !!flag && flag.alive;
@@ -696,10 +854,7 @@ export default class GameView extends cc.Component {
     for (let i = 0; i < last; i++) {
       if (remain <= segments[i] || i === last - 1) {
         const k = segments[i] > 0 ? Math.min(1, remain / segments[i]) : 1;
-        return {
-          x: lerp(points[i].x, points[i + 1].x, k),
-          y: lerp(points[i].y, points[i + 1].y, k)
-        };
+        return { x: lerp(points[i].x, points[i + 1].x, k), y: lerp(points[i].y, points[i + 1].y, k) };
       }
       remain -= segments[i];
     }
@@ -744,6 +899,13 @@ export default class GameView extends cc.Component {
     }
   }
 
+  private hideAllLabels(): void {
+    for (let i = 0; i < this.labelPool.length; i++) {
+      this.labelPool[i].node.active = false;
+    }
+    this.labelIndex = 0;
+  }
+
   private addButton(x: number, y: number, w: number, h: number, text: string, cb: () => void, opts: ButtonOptions = {}): void {
     const base = opts.color || [38, 74, 112];
     const hover = this.pointInRect(this.pointer, x, y, w, h);
@@ -785,7 +947,11 @@ export default class GameView extends cc.Component {
     else if (this.phase === 'mapedit') this.drawMapEdit();
     else if (this.phase === 'battle' || this.phase === 'result') {
       this.drawBattle();
-      if (this.phase === 'result') this.drawResult();
+      if (this.phase === 'result') {
+        this.hideAllLabels();
+        this.buttons = [];
+        this.drawResult();
+      }
     }
     if (this.drag) this.drawDrag();
     this.finishText();
@@ -815,7 +981,7 @@ export default class GameView extends cc.Component {
     this.boardOffsetY = 0;
     this.requestText('地图编辑 · 点击两个点位循环切换道路', 0, 336, 24, makeColor(255, 226, 158));
     this.requestText('无 → 公路(一步一步走) → 铁路(可一直直行) → 无', 0, 306, 17, makeColor(180, 218, 240));
-    this.requestText('铁路：可一直走；只有沿左右边列纵向到达角部、再对角转入邻方的线段不算拐弯，其余转弯只有工兵可走', 0, 280, 14, makeColor(150, 180, 205));
+    this.requestText('铁路：可一直走；角部斜线可在本方与相邻阵营间往返，之后沿该列直行（上下纵向、左右横向）；同一步已进入他方后不可再斜穿，其余转弯仅工兵可走', 0, 280, 13, makeColor(150, 180, 205));
     this.drawBoardBase(false);
 
     for (const key in this.state.nodes) {
@@ -1096,7 +1262,7 @@ export default class GameView extends cc.Component {
     }
   }
 
-  private drawPieceShape(x: number, y: number, radius: number, rank: RankKey, side: number, hidden: boolean, small: boolean, orientationSide?: number): void {
+  private drawPieceShape(x: number, y: number, radius: number, rank: RankKey, side: number, hidden: boolean, small: boolean, orientationSide?: number, revealed: boolean = false): void {
     const g = this.g;
     const sc = SIDE_INFO[side].color;
     const info = RANK[rank] || RANK.engineer;
@@ -1122,7 +1288,7 @@ export default class GameView extends cc.Component {
     } else {
       drawRoundRect(g, x - w / 2, y - h / 2, w, h, 5, makeColor(sc[0], sc[1], sc[2], 245), makeColor(255, 255, 255, 210), 2.5);
     }
-    const showText = side === 0 || side === 2 ? (rank !== 'flag' || side === 0) : false;
+    const showText = revealed || ((side === 0 || side === 2) && (rank !== 'flag' || side === 0));
     if (showText) {
       let fontSize = Math.round(radius * (info.short.length > 2 ? 0.58 : 0.82));
       fontSize = Math.min(fontSize, Math.round(w * 0.42));
@@ -1140,9 +1306,13 @@ export default class GameView extends cc.Component {
       const node = state.nodes[piece.nodeId];
       const pos = this.piecePos[id] || this.gridToLocal(node.x, node.y);
       const flagExposed = piece.rank === 'flag' && this.isFlagExposed(piece.side);
-      const hidden = piece.side !== 0 && piece.side !== 2 && !flagExposed;
+      const hidden = piece.side !== 0 && piece.side !== 2 && !flagExposed && !this.showEnemyRanks;
       const orientation = node.side >= 0 ? node.side : piece.side;
-      this.drawPieceShape(pos.x, pos.y, this.cell * 0.34, piece.rank, piece.side, hidden, false, orientation);
+      this.drawPieceShape(pos.x, pos.y, this.cell * 0.34, piece.rank, piece.side, hidden, false, orientation, flagExposed || this.showEnemyRanks);
+      if (flagExposed) {
+        drawCircle(this.g, pos.x, pos.y, this.cell * 0.46, null, makeColor(255, 220, 100, 240), 4);
+        this.requestText('军旗', pos.x, pos.y - this.cell * 0.55, 12, makeColor(255, 232, 140));
+      }
       if (piece.kills > 0 && !hidden) {
         this.requestText('★' + piece.kills, pos.x, pos.y - this.cell * 0.4, 11, makeColor(255, 220, 120));
       }
@@ -1203,31 +1373,35 @@ export default class GameView extends cc.Component {
   private drawHud(): void {
     const state = this.state;
     if (!state) return;
-    this.drawSidePanel(-548, 236, 0, '红军 · 你');
-    this.drawSidePanel(-548, 92, 2, '绿方 · 盟友');
-    this.drawSidePanel(548, 236, 1, '蓝方 · 敌军');
-    this.drawSidePanel(548, 92, 3, '黄方 · 敌军');
+    this.drawSidePanel(-470, 236, 0, '红军 · 你');
+    this.drawSidePanel(-470, 92, 2, '绿方 · 盟友');
+    this.drawSidePanel(470, 236, 1, '蓝方 · 敌军');
+    this.drawSidePanel(470, 92, 3, '黄方 · 敌军');
 
-    const turnText = state.turn === 0 ? '你的回合' : SIDE_INFO[state.turn].name + '行动中';
-    this.requestText(turnText, 0, 296, 22, state.turn === 0 ? makeColor(255, 226, 140) : makeColor(200, 220, 240));
+    const rapid = this.totalAlive() < 20;
+    const turnText = (state.turn === 0 ? '你的回合' : SIDE_INFO[state.turn].name + '行动中') +
+      ' · ' + Math.ceil(Math.max(0, state.timeLeft)) + 's' + (rapid ? ' · 决战时刻' : '');
+    this.requestText(turnText, 0, 316, 20, state.turn === 0 ? makeColor(255, 226, 140) : makeColor(200, 220, 240));
     const barWidth = 340;
-    const ratio = Math.max(0, Math.min(1, state.timeLeft / (this.totalAlive() < 20 ? 5 : 10)));
+    const ratio = Math.max(0, Math.min(1, state.timeLeft / (rapid ? 5 : 10)));
     this.g.fillColor = makeColor(20, 36, 50, 230);
-    this.g.rect(-barWidth / 2, 274, barWidth, 10);
+    this.g.rect(-barWidth / 2, 306, barWidth, 8);
     this.g.fill();
     this.g.fillColor = ratio < 0.3 ? makeColor(240, 90, 70) : makeColor(96, 214, 158);
-    this.g.rect(-barWidth / 2, 274, barWidth * ratio, 10);
+    this.g.rect(-barWidth / 2, 306, barWidth * ratio, 8);
     this.g.fill();
-    this.requestText(Math.ceil(Math.max(0, state.timeLeft)) + 's' + (this.totalAlive() < 20 ? ' · 决战时刻' : ''), 0, 258, 14, makeColor(190, 212, 232));
 
     for (let i = 0; i < Math.min(3, state.logs.length); i++) {
       const log = state.logs[i];
-      this.requestText(log.text, 0, -300 + i * 22, 14, makeColor(log.color[0], log.color[1], log.color[2]));
+      this.requestText(log.text, 0, -344 + i * 18, 12, makeColor(log.color[0], log.color[1], log.color[2]));
     }
 
-    this.addButton(-548, -268, 150, 44, '返回大厅', () => this.enterMenu(), { color: [52, 62, 78], size: 17 });
-    this.addButton(-368, -268, 150, 44, '投降', () => this.finish(false, '你选择了投降'), { color: [120, 54, 58], size: 17 });
-    this.addButton(548, -268, 150, 44, '玩法提示', () => {
+    this.addButton(-545, -330, 150, 44, '返回大厅', () => this.enterMenu(), { color: [52, 62, 78], size: 17 });
+    this.addButton(-390, -330, 150, 44, '投降', () => this.finish(false, '你选择了投降'), { color: [120, 54, 58], size: 17 });
+    this.addButton(545, -280, 150, 44, this.showEnemyRanks ? '明棋：开' : '明棋：关', () => {
+      this.showEnemyRanks = !this.showEnemyRanks;
+    }, { color: this.showEnemyRanks ? [46, 116, 92] : [58, 72, 92], size: 17 });
+    this.addButton(545, -330, 150, 44, '玩法提示', () => {
       this.addLog('提示：点击己方棋子查看绿色可走点，红色×为可攻击目标；工兵可在铁路任意转弯。', [255, 230, 150]);
     }, { color: [48, 82, 112], size: 17 });
   }
@@ -1313,6 +1487,7 @@ export default class GameView extends cc.Component {
   }
 
   private onTouchEnd(event: cc.Touch): void {
+    if (this.moveAnimating) return;
     const location = event.getLocation();
     const p = this.node.convertToNodeSpaceAR(location);
     this.pointer = p;

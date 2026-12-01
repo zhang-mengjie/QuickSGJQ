@@ -241,8 +241,10 @@ export function generateLayout(state: GameState, side: number, style: string): L
     layout[mineNode.id] = takeRank('mine');
   }
 
-  const bombNode = takeNode(n => n.depth <= 2, false);
-  layout[bombNode.id] = takeRank('bomb');
+  for (let i = 0; i < 3; i++) {
+    const bombNode = takeNode(n => n.depth <= 2, false);
+    layout[bombNode.id] = takeRank('bomb');
+  }
 
   let bigNodes: NodeData[];
   if (style === 'defense') {
@@ -295,9 +297,9 @@ export function generateDefaultLayout(state: GameState, side: number): Layout {
 
   assign(4, 1, 'engineer');
   assign(5, 1, 'platoon');
-  assign(6, 1, 'company');
+  assign(6, 1, 'bomb');
   assign(7, 1, 'engineer');
-  assign(8, 1, 'platoon');
+  assign(8, 1, 'bomb');
 
   assign(4, 3, 'division');
   assign(5, 3, 'brigade');
@@ -317,6 +319,7 @@ export function populatePieces(state: GameState, layouts: Layout[]): void {
       const rank = layout[nodeId];
       const info = RANK[rank];
       const id = 'p' + side + '_' + counters[side]++;
+      const node = state.nodes[nodeId];
       const piece: PieceData = {
         id: id,
         side: side,
@@ -328,7 +331,7 @@ export function populatePieces(state: GameState, layouts: Layout[]): void {
         nodeId: nodeId,
         alive: true,
         revealed: false,
-        locked: false,
+        locked: !!node && node.type === 'hq',
         kills: 0
       };
       state.pieces[id] = piece;

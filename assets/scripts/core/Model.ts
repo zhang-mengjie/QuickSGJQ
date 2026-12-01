@@ -124,8 +124,8 @@ export const CENTER = 6;
 
 export const RANK_LIST: RankKey[] = [
   'flag', 'commander', 'general', 'division', 'division',
-  'brigade', 'brigade', 'regiment', 'battalion', 'company', 'company',
-  'platoon', 'platoon', 'engineer', 'engineer', 'mine', 'mine', 'bomb'
+  'brigade', 'brigade', 'regiment', 'battalion', 'company',
+  'platoon', 'engineer', 'engineer', 'mine', 'mine', 'bomb', 'bomb', 'bomb'
 ];
 
 export const RANK: { [key: string]: RankInfo } = {

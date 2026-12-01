@@ -32,7 +32,7 @@ export function getLegalMoves(state: GameState, piece: PieceData, debug?: boolea
     return moves;
   }
   const start = state.nodes[piece.nodeId];
-  const seen: { [id: string]: boolean } = {};
+  const bestPaths: { [id: string]: string[] } = {};
 
   const pos = (id: string): string => {
     const node = state.nodes[id];
@@ -51,10 +51,6 @@ export function getLegalMoves(state: GameState, piece: PieceData, debug?: boolea
   }
 
   function tryStop(toId: string, path: string[]): void {
-    if (seen[toId]) {
-      trace('  停靠 ' + pos(toId) + ' 已在结果中，跳过');
-      return;
-    }
     const node = state.nodes[toId];
     const occupant = occupantPiece(state, toId);
     if (occupant && isFriendly(piece.side, occupant.side)) {
@@ -65,95 +61,223 @@ export function getLegalMoves(state: GameState, piece: PieceData, debug?: boolea
       trace('  停靠 ' + pos(toId) + ' 行营内有' + occupantDesc(occupant) + '，不可进入');
       return;
     }
-    seen[toId] = true;
-    moves.push({ to: toId, capture: !!occupant, path: path.slice() });
+    const existing = bestPaths[toId];
+    if (existing && existing.length <= path.length) {
+      trace('  停靠 ' + pos(toId) + ' 已有更短路径（' + existing.length + ' 步），跳过本次 ' + path.length + ' 步路径');
+      return;
+    }
+    bestPaths[toId] = path.slice();
+    const found = moves.filter(m => m.to === toId)[0];
+    if (found) found.path = path.slice();
+    else moves.push({ to: toId, capture: !!occupant, path: path.slice() });
     trace('  停靠 ' + pos(toId) + ' 可通过' + (occupant ? '，可攻击' : '（空位）') + '，路径 ' + path.length + ' 步');
   }
 
+  const adjacentSides = (a: number, b: number): boolean =>
+    a >= 0 && b >= 0 && ((a + 1) % 4 === b || (b + 1) % 4 === a);
+
   for (let i = 0; i < start.roads.length; i++) tryStop(start.roads[i].to, [start.roads[i].to]);
 
-  function dfsStraight(fromId: string, toId: string, dir: { x: number; y: number } | null,
-                       visited: { [id: string]: boolean }, path: string[]): void {
-    if (visited[toId]) {
-      trace('  铁路直行 ' + pos(toId) + ' 已访问，跳过');
-      return;
-    }
+  interface StraightState {
+    id: string;
+    path: string[];
+    dir: { x: number; y: number } | null;
+    locked: boolean;
+    enteredForeign: boolean;
+  }
+  interface EngineerState {
+    id: string;
+    path: string[];
+    lockDir: { x: number; y: number } | null;
+    incomingDir: { x: number; y: number } | null;
+    enteredForeign: boolean;
+  }
+  const dirKey = (d: { x: number; y: number } | null): string => d ? d.x + ',' + d.y : '-';
+
+  function stepOf(fromId: string, toId: string) {
     const from = state.nodes[fromId];
     const to = state.nodes[toId];
     const dx = to.x - from.x;
     const dy = to.y - from.y;
     const sx = dx > 0 ? 1 : (dx < 0 ? -1 : 0);
     const sy = dy > 0 ? 1 : (dy < 0 ? -1 : 0);
-    const diagonal = sx !== 0 && sy !== 0;
-    if (dir && !diagonal && (sx !== dir.x || sy !== dir.y)) {
-      trace('  铁路直行 ' + pos(fromId) + ' -> ' + pos(toId) + ' 由方向(' + dir.x + ',' + dir.y + ')转为(' + sx + ',' + sy +
-        ')，非阵营角部斜线不可拐弯，停止');
-      return;
+    return { from: from, to: to, sx: sx, sy: sy, diagonal: sx !== 0 && sy !== 0 };
+  }
+
+  function bfsStraight(): void {
+    const queue: StraightState[] = [];
+    for (let i = 0; i < start.rails.length; i++) {
+      queue.push({
+        id: start.rails[i].to,
+        path: [start.rails[i].to],
+        dir: null,
+        locked: false,
+        enteredForeign: false
+      });
     }
-    if (diagonal) {
-      if (dir && dir.x !== 0) {
+    const stateSeen: { [key: string]: boolean } = {};
+    while (queue.length) {
+      const cur = queue.shift() as StraightState;
+      const key = 'S|' + cur.id + '|' + dirKey(cur.dir) + '|' + (cur.locked ? 1 : 0) + '|' + (cur.enteredForeign ? 1 : 0);
+      if (stateSeen[key]) continue;
+      stateSeen[key] = true;
+
+      const toId = cur.id;
+      const fromId = cur.path.length > 1 ? cur.path[cur.path.length - 2] : (piece.nodeId as string);
+      const step = stepOf(fromId, toId);
+      const to = step.to;
+      const from = step.from;
+      const sx = step.sx;
+      const sy = step.sy;
+      const diagonal = step.diagonal;
+      const dir = cur.dir;
+      if (dir && !diagonal && (sx !== dir.x || sy !== dir.y)) {
+        trace('  铁路直行 ' + pos(fromId) + ' -> ' + pos(toId) + ' 由方向(' + dir.x + ',' + dir.y + ')转为(' + sx + ',' + sy +
+          ')，非阵营角部斜线不可拐弯，停止');
+        continue;
+      }
+      if (diagonal) {
+        if (cur.enteredForeign) {
+          trace('  阵营角部斜线 ' + pos(fromId) + ' -> ' + pos(toId) +
+            ' 本次行棋已进入其他阵营，不可再从角部斜穿，停止');
+          continue;
+        }
+        if (!adjacentSides(from.side, to.side)) {
+          trace('  阵营角部斜线 ' + pos(fromId) + ' -> ' + pos(toId) + ' 非相邻阵营，不可斜穿，停止');
+          continue;
+        }
+        const horizontalFrom = from.side === 0 || from.side === 2;
+        const approachOk = from.side !== piece.side || !dir
+          ? true
+          : (horizontalFrom ? dir.x === 0 : dir.y === 0);
+        if (!approachOk) {
+          trace('  阵营角部斜线 ' + pos(fromId) + ' -> ' + pos(toId) +
+            ' 必须从本方边列方向到达角点，当前进入方向不符，停止');
+          continue;
+        }
         trace('  阵营角部斜线 ' + pos(fromId) + ' -> ' + pos(toId) +
-          ' 由横向沿最上/最下一行到达角点，只有沿最左/最右列纵向来的棋子可转入邻方，停止');
-        return;
+          ' 相邻阵营边列对接，不算拐弯；之后沿邻方该列继续前进');
       }
-      trace('  阵营角部斜线 ' + pos(fromId) + ' -> ' + pos(toId) + ' 对角连接不算拐弯，允许通过并重新确定方向');
-    }
-    const nextDir = diagonal ? null : (dir || { x: sx, y: sy });
-    const occupant = occupantPiece(state, toId);
-    if (occupant) {
-      const attackable = !isFriendly(piece.side, occupant.side) && to.type !== 'camp';
-      trace('  铁路直行 ' + pos(toId) + ' 遇到' + occupantDesc(occupant) +
-        (to.type === 'camp' ? '（行营）' : '') + '，' + (attackable ? '可攻击并停止' : '不可通过并停止'));
-      if (attackable) tryStop(toId, path);
-      return;
-    }
-    trace('  铁路直行 ' + pos(toId) + ' 空位，可继续' + (diagonal ? '（已转向，重新确定方向）' : '直行'));
-    tryStop(toId, path);
-    visited[toId] = true;
-    for (let i = 0; i < to.rails.length; i++) {
-      const next = state.nodes[to.rails[i].to];
-      const ndx = next.x - to.x;
-      const ndy = next.y - to.y;
-      const nsx = ndx > 0 ? 1 : (ndx < 0 ? -1 : 0);
-      const nsy = ndy > 0 ? 1 : (ndy < 0 ? -1 : 0);
-      const nextDiagonal = nsx !== 0 && nsy !== 0;
-      if (nextDiagonal || nextDir === null || (nsx === nextDir.x && nsy === nextDir.y)) {
-        dfsStraight(toId, next.id, nextDir, visited, path.concat([next.id]));
-      } else {
-        trace('  铁路直行 ' + pos(toId) + ' -> ' + pos(next.id) + ' 方向(' + nsx + ',' + nsy + ')与既定方向不一致，跳过');
+      const nextDir = diagonal
+        ? ((to.side === 0 || to.side === 2) ? { x: 0, y: sy } : { x: sx, y: 0 })
+        : (dir || { x: sx, y: sy });
+      const nextLocked = cur.locked || diagonal;
+      const nextEnteredForeign = cur.enteredForeign || (to.side >= 0 && to.side !== piece.side);
+      const occupant = occupantPiece(state, toId);
+      if (occupant) {
+        const attackable = !isFriendly(piece.side, occupant.side) && to.type !== 'camp';
+        trace('  铁路直行 ' + pos(toId) + ' 遇到' + occupantDesc(occupant) +
+          (to.type === 'camp' ? '（行营）' : '') + '，' + (attackable ? '可攻击并停止' : '不可通过并停止'));
+        if (attackable) tryStop(toId, cur.path);
+        continue;
+      }
+      trace('  铁路直行 ' + pos(toId) + ' 空位，可继续' + (nextLocked ? '（转角后锁定沿邻方边列方向，不可转向）' : '直行'));
+      tryStop(toId, cur.path);
+      for (let i = 0; i < to.rails.length; i++) {
+        const next = state.nodes[to.rails[i].to];
+        const ndx = next.x - to.x;
+        const ndy = next.y - to.y;
+        const nsx = ndx > 0 ? 1 : (ndx < 0 ? -1 : 0);
+        const nsy = ndy > 0 ? 1 : (ndy < 0 ? -1 : 0);
+        const nextDiagonal = nsx !== 0 && nsy !== 0;
+        if (!nextLocked && (nextDiagonal || nextDir === null)) {
+          queue.push({ id: next.id, path: cur.path.concat([next.id]), dir: nextDir, locked: nextLocked, enteredForeign: nextEnteredForeign });
+        } else if (!nextDiagonal && nsx === nextDir.x && nsy === nextDir.y) {
+          queue.push({ id: next.id, path: cur.path.concat([next.id]), dir: nextDir, locked: nextLocked, enteredForeign: nextEnteredForeign });
+        } else {
+          trace('  铁路直行 ' + pos(toId) + ' -> ' + pos(next.id) + ' 转角后只能沿邻方边列方向前进，不可转向或再次斜穿，跳过');
+        }
       }
     }
   }
 
-  function dfsEngineer(toId: string, visited: { [id: string]: boolean }, path: string[]): void {
-    if (visited[toId]) {
-      trace('  工兵铁路 ' + pos(toId) + ' 已访问，跳过');
-      return;
+  function bfsEngineer(): void {
+    const queue: EngineerState[] = [];
+    for (let i = 0; i < start.rails.length; i++) {
+      queue.push({
+        id: start.rails[i].to,
+        path: [start.rails[i].to],
+        lockDir: null,
+        incomingDir: null,
+        enteredForeign: false
+      });
     }
-    const to = state.nodes[toId];
-    visited[toId] = true;
-    const occupant = occupantPiece(state, toId);
-    if (occupant) {
-      const attackable = !isFriendly(piece.side, occupant.side) && to.type !== 'camp';
-      trace('  工兵铁路 ' + pos(toId) + ' 遇到' + occupantDesc(occupant) +
-        (to.type === 'camp' ? '（行营）' : '') + '，' + (attackable ? '可攻击并停止' : '不可通过并停止'));
-      if (attackable) tryStop(toId, path);
-      return;
-    }
-    trace('  工兵铁路 ' + pos(toId) + ' 空位，可继续（工兵可转弯）');
-    tryStop(toId, path);
-    for (let i = 0; i < to.rails.length; i++) {
-      dfsEngineer(to.rails[i].to, visited, path.concat([to.rails[i].to]));
+    const stateSeen: { [key: string]: boolean } = {};
+    while (queue.length) {
+      const cur = queue.shift() as EngineerState;
+      const key = 'E|' + cur.id + '|' + dirKey(cur.lockDir) + '|' + dirKey(cur.incomingDir) + '|' + (cur.enteredForeign ? 1 : 0);
+      if (stateSeen[key]) continue;
+      stateSeen[key] = true;
+
+      const toId = cur.id;
+      const fromId = cur.path.length > 1 ? cur.path[cur.path.length - 2] : (piece.nodeId as string);
+      const from = fromId ? state.nodes[fromId] : null;
+      const step = from ? stepOf(fromId, toId) : null;
+      const sx = step ? step.sx : 0;
+      const sy = step ? step.sy : 0;
+      const diagonal = !!step && step.diagonal;
+      const to = state.nodes[toId];
+      if (diagonal) {
+        if (cur.enteredForeign) {
+          trace('  工兵阵营角部斜线 ' + pos(fromId) + ' -> ' + pos(toId) +
+            ' 本次行棋已进入其他阵营，不可再从角部斜穿，停止');
+          continue;
+        }
+        if (from && !adjacentSides(from.side, to.side)) {
+          trace('  工兵阵营角部斜线 ' + pos(fromId) + ' -> ' + pos(toId) + ' 非相邻阵营，不可斜穿，停止');
+          continue;
+        }
+        const horizontalFrom = from && (from.side === 0 || from.side === 2);
+        const approachOk = !from || from.side !== piece.side || !cur.incomingDir
+          ? true
+          : (horizontalFrom ? cur.incomingDir.x === 0 : cur.incomingDir.y === 0);
+        if (!approachOk) {
+          trace('  工兵阵营角部斜线 ' + pos(fromId) + ' -> ' + pos(toId) +
+            ' 必须从本方边列方向到达角点，当前进入方向不符，停止');
+          continue;
+        }
+        trace('  工兵阵营角部斜线 ' + pos(fromId) + ' -> ' + pos(toId) +
+          ' 相邻阵营边列对接，之后沿邻方该列继续前进');
+      }
+      const nextLock = diagonal
+        ? ((to.side === 0 || to.side === 2) ? { x: 0, y: sy } : { x: sx, y: 0 })
+        : cur.lockDir;
+      const nextIncoming = { x: sx, y: sy };
+      const nextEnteredForeign = cur.enteredForeign || (to.side >= 0 && to.side !== piece.side);
+      const occupant = occupantPiece(state, toId);
+      if (occupant) {
+        const attackable = !isFriendly(piece.side, occupant.side) && to.type !== 'camp';
+        trace('  工兵铁路 ' + pos(toId) + ' 遇到' + occupantDesc(occupant) +
+          (to.type === 'camp' ? '（行营）' : '') + '，' + (attackable ? '可攻击并停止' : '不可通过并停止'));
+        if (attackable) tryStop(toId, cur.path);
+        continue;
+      }
+      trace('  工兵铁路 ' + pos(toId) + ' 空位，可继续' + (nextLock ? '（转角后锁定沿邻方边列方向，不可转向）' : '（工兵可转弯）'));
+      tryStop(toId, cur.path);
+      for (let i = 0; i < to.rails.length; i++) {
+        const next = state.nodes[to.rails[i].to];
+        const ndx = next.x - to.x;
+        const ndy = next.y - to.y;
+        const nsx = ndx > 0 ? 1 : (ndx < 0 ? -1 : 0);
+        const nsy = ndy > 0 ? 1 : (ndy < 0 ? -1 : 0);
+        const nextDiagonal = nsx !== 0 && nsy !== 0;
+        if (nextLock && (nextDiagonal || nsx !== nextLock.x || nsy !== nextLock.y)) {
+          trace('  工兵铁路 ' + pos(toId) + ' -> ' + pos(next.id) + ' 转角后只能沿邻方边列方向前进，不可转向，跳过');
+          continue;
+        }
+        queue.push({
+          id: next.id,
+          path: cur.path.concat([next.id]),
+          lockDir: nextLock,
+          incomingDir: nextIncoming,
+          enteredForeign: nextEnteredForeign
+        });
+      }
     }
   }
 
-  for (let i = 0; i < start.rails.length; i++) {
-    const visited: { [id: string]: boolean } = {};
-    visited[piece.nodeId] = true;
-    const first = start.rails[i].to;
-    if (piece.rank === 'engineer') dfsEngineer(first, visited, [first]);
-    else dfsStraight(piece.nodeId, first, null, visited, [first]);
-  }
+  if (piece.rank === 'engineer') bfsEngineer();
+  else bfsStraight();
   if (debug) {
     const list = moves.map(m => pos(m.to) + (m.capture ? '(吃)' : '')).join(' ');
     console.log('[寻路] 检测完成，共 ' + moves.length + ' 个可走点：' + (list || '无'));
